@@ -3,37 +3,63 @@ import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 import seaborn as sns
-from sklearn.tree import DecisionTreeRegressor, plot_tree
+from sklearn.tree import DecisionTreeRegressor
 from sklearn.model_selection import train_test_split
-from sklearn.experimental import enable_iterative_imputer 
+from sklearn.experimental import enable_iterative_imputer
 from sklearn.impute import IterativeImputer
+from PIL import Image
 import re
 import warnings
+import os
 
 warnings.filterwarnings('ignore')
 
-# ==============================================================================
-# Global Visual Settings (Minimalist Publication Style)
-# ==============================================================================
+MM_TO_INCH = 1 / 25.4
+WIDTH_SINGLE = 86 * MM_TO_INCH   # 86mm
+WIDTH_DOUBLE = 178 * MM_TO_INCH  # 178mm
+
 plt.rcParams['font.family'] = 'sans-serif'
 plt.rcParams['font.sans-serif'] = ['Arial']
 plt.rcParams['axes.unicode_minus'] = False
-sns.set_theme(style="white", font='Arial', rc={'axes.facecolor':'white', 'figure.facecolor':'white'})
+plt.rcParams['font.size'] = 8
+plt.rcParams['axes.labelsize'] = 8
+plt.rcParams['xtick.labelsize'] = 8
+plt.rcParams['ytick.labelsize'] = 8
+plt.rcParams['legend.fontsize'] = 8
+plt.rcParams['lines.linewidth'] = 0.7
+plt.rcParams['axes.linewidth'] = 0.7
+plt.rcParams['grid.linewidth'] = 0.7
+plt.rcParams['patch.linewidth'] = 0.7
 
-FS_LABEL = 12       
-FS_TICK = 10        
-FS_TEXT = 10        
-FS_LEGEND = 10      
-FS_TREE = 11        
+sns.set_theme(style="white", font='Arial', rc={
+    'axes.facecolor':'white', 
+    'figure.facecolor':'white',
+    'axes.linewidth': 0.7,
+    'grid.linewidth': 0.7,
+    'lines.linewidth': 0.7
+})
 
-# ==============================================================================
-# 1. Data Loading and Preprocessing (MICE & RDI)
-# ==============================================================================
-# Please verify the file path
-file_path = r"C:\Users\smj\Desktop\rct_data.xlsx" 
+def save_figure(fig, path, dpi=400, to_cmyk=False):
+    if to_cmyk:
+        temp_path = path.replace('.tif', '_temp.png').replace('.png', '_temp.png')
+        fig.savefig(temp_path, dpi=dpi, bbox_inches='tight', facecolor='white')
+        try:
+            img = Image.open(temp_path)
+            img_cmyk = img.convert('CMYK')
+            final_path = os.path.splitext(path)[0] + '.tif'
+            img_cmyk.save(final_path, compression='tiff_lzw', dpi=(dpi, dpi))
+            os.remove(temp_path)
+            print(f"Saved (CMYK): {final_path}")
+        except Exception as e:
+            print(f"Error converting to CMYK: {e}")
+    else:
+        fig.savefig(path, dpi=dpi, bbox_inches='tight', facecolor='white')
+        print(f"Saved: {path}")
+
+file_path = r"C:\Users\smj\Desktop\rct数据.xlsx"
 
 try:
-    print("[Step 1] Loading data...")
+    print("Processing data...")
     df = pd.read_excel(file_path)
     df.columns = df.columns.str.strip()
     
@@ -43,11 +69,9 @@ try:
     col_dose = 'Drug Dose'
     col_tumor = 'Tumor Type'
     
-    # Basic Calculation
     df['HFSR_Rate'] = df[col_events] / df[col_total]
     df = df[df['HFSR_Rate'] <= 1.0]
 
-    # Dose Cleaning
     def clean_dose_to_mg(text):
         text = str(text).lower()
         match = re.search(r"(\d+\.?\d*)", text)
@@ -56,7 +80,6 @@ try:
         return base * mult
     df['Daily_Dose_mg'] = df[col_dose].apply(clean_dose_to_mg)
 
-    # Dose Standardization
     standard_dose_map = {
         'Sorafenib': 800, 'Sunitinib': 50, 'Pazopanib': 800, 'Axitinib': 10,
         'Regorafenib': 160, 'Cabozantinib': 60, 'Lenvatinib': 24, 'Apatinib': 500,
@@ -72,94 +95,40 @@ try:
     df['Relative_Dose'] = df['Daily_Dose_mg'] / df['Standard_Dose']
     df['Relative_Dose'] = df['Relative_Dose'].fillna(1.0)
 
-    # MICE Imputation
-    print("Executing MICE imputation...")
     df['Mean_Age_Cleaned'] = pd.to_numeric(df['Mean Age'], errors='coerce')
     df['Male_Prop_Cleaned'] = pd.to_numeric(df['Patient Proportion - Male'], errors='coerce')
     impute_cols = ['Relative_Dose', 'Mean_Age_Cleaned', 'Male_Prop_Cleaned']
+    
     mice_imputer = IterativeImputer(max_iter=10, random_state=42)
     df_imputed = mice_imputer.fit_transform(df[impute_cols])
     df[impute_cols] = df_imputed
 
-    # Modeling Preparation
-    numeric_cols = ['Relative_Dose', 'Mean_Age_Cleaned', 'Male_Prop_Cleaned']
     cat_cols = [col_drug, col_tumor, 'ECOG']
     for c in cat_cols: df[c] = df[c].fillna('Unknown').astype(str)
     
-    X_encoded = pd.get_dummies(df[numeric_cols + cat_cols], columns=cat_cols)
+    X_encoded = pd.get_dummies(df[impute_cols + cat_cols], columns=cat_cols)
     y_rate = df['HFSR_Rate']
     global_mean = df['HFSR_Rate'].mean()
-    print("Data preparation complete.")
+
+    def empirical_bayes_shrinkage(events, totals):
+        raw_rates = events / totals
+        m = raw_rates.mean()
+        v = raw_rates.var()
+        if v < 1e-6: v = 1e-6
+        alpha_hat = m * ((m * (1 - m) / v) - 1)
+        beta_hat = (1 - m) * ((m * (1 - m) / v) - 1)
+        if alpha_hat <= 0 or beta_hat <= 0: alpha_hat, beta_hat = 1.0, 1.0
+        return (events + alpha_hat) / (totals + alpha_hat + beta_hat)
+
+    # Train model for later use (Validation/Subgroup)
+    model = DecisionTreeRegressor(max_depth=4, min_samples_leaf=15, random_state=42)
+    model.fit(X_encoded, y_rate)
 
 except Exception as e:
-    print(f"Data processing failed: {e}")
+    print(f"Data processing error: {e}")
     exit()
 
-# Empirical Bayes Shrinkage Function
-def empirical_bayes_shrinkage(events, totals):
-    raw_rates = events / totals
-    m = raw_rates.mean()
-    v = raw_rates.var()
-    if v < 1e-6: v = 1e-6
-    alpha_hat = m * ((m * (1 - m) / v) - 1)
-    beta_hat = (1 - m) * ((m * (1 - m) / v) - 1)
-    if alpha_hat <= 0 or beta_hat <= 0: alpha_hat, beta_hat = 1.0, 1.0
-    return (events + alpha_hat) / (totals + alpha_hat + beta_hat)
-
-# ==============================================================================
-# Figure 1: Flowchart
-# ==============================================================================
-print("[Step 2] Plotting Figure 1 (Flowchart)...")
-fig, ax = plt.subplots(figsize=(10, 12))
-fig.patch.set_facecolor('white')
-ax.set_facecolor('white')
-ax.set_xlim(0, 10)
-ax.set_ylim(0, 10)
-plt.axis('off')
-
-def draw_box(x, y, width, height, text, color='#E3F2FD', edgecolor='#1565C0'):
-    rect = mpatches.FancyBboxPatch((x, y), width, height, boxstyle="round,pad=0.1", 
-                                   linewidth=2, edgecolor=edgecolor, facecolor=color)
-    ax.add_patch(rect)
-    plt.text(x + width/2, y + height/2, text, ha='center', va='center', fontsize=FS_TEXT+1, fontweight='bold', linespacing=1.5)
-def draw_arrow(x_start, y_start, x_end, y_end):
-    plt.arrow(x_start, y_start, x_end - x_start, y_end - y_start, 
-              head_width=0.15, head_length=0.2, fc='gray', ec='gray', length_includes_head=True)
-
-draw_box(2.5, 8.5, 5, 1, "Data Source: Pooled Analysis\n(239 RCTs, N = 26,451)\n18 VEGFR-TKIs included")
-draw_arrow(5, 8.5, 5, 7.5)
-draw_box(2.5, 6.5, 5, 1.2, "Data Preprocessing\n(RDI Standardization)\n(MICE Imputation & Empirical Bayes Shrinkage)", color='#FFF9C4', edgecolor='#FBC02D')
-draw_arrow(5, 6.5, 5, 5.5)
-draw_box(2.5, 4.5, 5, 1, "Random Split (7:3)\nTraining Cohort (70%) vs. Validation Cohort (30%)")
-draw_arrow(5, 4.5, 2.5, 3.5)
-draw_arrow(5, 4.5, 7.5, 3.5)
-draw_box(0.5, 2.5, 4, 1, "Model Development\n(Decision Tree Regressor)\nMax Depth=4, Min Leaf=15", color='#E8F5E9', edgecolor='#2E7D32')
-draw_box(5.5, 2.5, 4, 1, "Internal Validation\n(Hold-out Strategy)\nTrend Test & Risk Ratio", color='#FFEBEE', edgecolor='#C62828')
-draw_arrow(2.5, 2.5, 5, 1.5)
-draw_arrow(7.5, 2.5, 5, 1.5)
-draw_box(2.5, 0.5, 5, 1, "Final Output: Risk Stratification System\n(Low / Intermediate / High Risk Groups)", color='#F3E5F5', edgecolor='#7B1FA2')
-plt.savefig(r"C:\Users\smj\Desktop\Figure1_Flowchart.png", dpi=300, bbox_inches='tight', facecolor='white')
-plt.show()
-
-# ==============================================================================
-# Figure 2: Decision Tree
-# ==============================================================================
-print("[Step 3] Plotting Figure 2 (Decision Tree)...")
-model = DecisionTreeRegressor(max_depth=4, min_samples_leaf=15, random_state=42)
-model.fit(X_encoded, y_rate)
-pretty_names = [c.replace(col_drug+'_', 'Drug: ').replace('Tumor Type_', 'Tumor: ').replace('ECOG_', 'ECOG: ') for c in X_encoded.columns]
-pretty_names = [n.replace('Relative_Dose', 'RDI').replace('Mean_Age_Cleaned', 'Age').replace('Male_Prop_Cleaned', 'Male%') for n in pretty_names]
-
-plt.figure(figsize=(24, 12), dpi=300)
-plot_tree(model, feature_names=pretty_names, filled=True, rounded=True, 
-          fontsize=FS_TREE, impurity=False, precision=2, proportion=False)
-plt.savefig(r"C:\Users\smj\Desktop\Figure2_Tree.png", dpi=300, bbox_inches='tight', facecolor='white')
-plt.show()
-
-# ==============================================================================
-# Figure 3: Heatmap (EBS)
-# ==============================================================================
-print("[Step 4] Plotting Figure 3 (Heatmap with EBS)...")
+print("Generating Figure 3")
 top_d = df[col_drug].value_counts().head(15).index
 top_t = df[col_tumor].value_counts().head(10).index
 sub_df = df[df[col_drug].isin(top_d) & df[col_tumor].isin(top_t)]
@@ -172,54 +141,46 @@ pivot_sorted = pivot_final.loc[
     pivot_final.mean(axis=0).sort_values().index
 ]
 
-plt.figure(figsize=(14, 9))
-ax = sns.heatmap(pivot_sorted, cmap='RdBu_r', annot=True, fmt='.2f', 
-            vmin=0, vmax=0.6, linewidths=1, linecolor='white',
-            annot_kws={'size': FS_TEXT})
-ax.set_xlabel('Intervention Drug', fontweight='bold', fontsize=FS_LABEL)
-ax.set_ylabel('Tumor Type', fontweight='bold', fontsize=FS_LABEL)
-ax.tick_params(axis='both', labelsize=FS_TICK)
-cbar = ax.collections[0].colorbar
-cbar.ax.tick_params(labelsize=FS_TICK)
-plt.savefig(r"C:\Users\smj\Desktop\Figure3_Heatmap.png", dpi=300, bbox_inches='tight', facecolor='white')
-plt.show()
+fig, ax = plt.subplots(figsize=(WIDTH_DOUBLE, WIDTH_DOUBLE * 0.6))
+sns.heatmap(pivot_sorted, cmap='RdBu_r', annot=True, fmt='.2f', 
+            vmin=0, vmax=0.6, linewidths=0.7, linecolor='white',
+            annot_kws={'size': 8}, cbar_kws={'label': 'HFSR Incidence Rate'})
 
-# ==============================================================================
-# Figure 4: Drug Evidence (Clean - No Grid)
-# ==============================================================================
-print("[Step 5] Plotting Figure 4 (Drug Evidence - Clean)...")
+ax.set_xlabel('Intervention Drug', fontweight='bold', fontsize=8)
+ax.set_ylabel('Tumor Type', fontweight='bold', fontsize=8)
+
+save_figure(fig, r"C:\Users\smj\Desktop\Figure3_Heatmap.tif", dpi=300, to_cmyk=True)
+
+print("Generating Figure 4")
 drug_stats = df.groupby(col_drug)['HFSR_Rate'].agg(['mean', 'count', 'std'])
 drug_stats['se'] = drug_stats['std'] / np.sqrt(drug_stats['count'])
 drug_stats = drug_stats.sort_values('mean', ascending=False)
 drug_stats = drug_stats[drug_stats['count'] > 2] 
 
-plt.figure(figsize=(10, 12))
-plt.errorbar(drug_stats['mean'], range(len(drug_stats)), xerr=1.96*drug_stats['se'], 
-             fmt='s', color='black', ecolor='gray', capsize=3, markersize=8)
+height_fig4 = len(drug_stats) * 0.3 + 1.5 
+fig, ax = plt.subplots(figsize=(WIDTH_SINGLE, height_fig4))
 
-plt.axvline(global_mean, color='#386cb0', linestyle='--', linewidth=1.5, 
-            label=f'Global Avg ({global_mean:.1%})')
+ax.errorbar(drug_stats['mean'], range(len(drug_stats)), xerr=1.96*drug_stats['se'], 
+             fmt='s', color='black', ecolor='gray', capsize=2, markersize=4,
+             linewidth=0.7, markeredgewidth=0.7)
+
+ax.axvline(global_mean, color='#386cb0', linestyle='--', linewidth=0.7, 
+            label=f'Global Avg')
 
 for i, (idx, row) in enumerate(drug_stats.iterrows()):
-    plt.text(row['mean'] + 1.96*row['se'] + 0.02, i, 
-             f"{row['mean']:.1%} (N={int(row['count'])})", va='center', fontsize=FS_TEXT)
+    ax.text(row['mean'] + 1.96*row['se'] + 0.02, i, 
+             f"{row['mean']:.1%}", va='center', fontsize=8)
 
-plt.yticks(range(len(drug_stats)), drug_stats.index, fontsize=FS_TICK, fontweight='bold')
-plt.xticks(fontsize=FS_TICK)
-plt.xlabel('HFSR Incidence Rate (Mean ± 95% CI)', fontsize=FS_LABEL, fontweight='bold')
-plt.legend(loc='upper right', frameon=True, fontsize=FS_LEGEND)
-
-# Remove grid completely
-plt.grid(False) 
+ax.set_yticks(range(len(drug_stats)))
+ax.set_yticklabels(drug_stats.index, fontsize=8)
+ax.set_xlabel('HFSR Incidence Rate', fontsize=8, fontweight='bold')
+ax.grid(False)
 sns.despine(left=True, bottom=False, top=True, right=True)
 
-plt.savefig(r"C:\Users\smj\Desktop\Figure4_DrugEvidence.png", dpi=300, bbox_inches='tight', facecolor='white')
-plt.show()
+save_figure(fig, r"C:\Users\smj\Desktop\Figure4_DrugEvidence.png", dpi=400)
 
 # ==============================================================================
-# Figure 5: Validation Trend (Clean)
-# ==============================================================================
-print("[Step 6] Plotting Figure 5 (Clean Validation)...")
+print("Generating Figure 5")
 X_train, X_val, y_train, y_val = train_test_split(X_encoded, y_rate, test_size=0.3, random_state=42)
 y_p_tr = model.predict(X_train)
 y_p_val = model.predict(X_val)
@@ -227,51 +188,39 @@ thr = np.percentile(y_p_tr, [33, 66])
 def get_r(p): return 'Low' if p<=thr[0] else 'Intermediate' if p<=thr[1] else 'High'
 
 res_df = pd.concat([
-    pd.DataFrame({'Risk': [get_r(x) for x in y_p_tr], 'Val': y_train, 'Group': 'Training Cohort'}),
-    pd.DataFrame({'Risk': [get_r(x) for x in y_p_val], 'Val': y_val, 'Group': 'Validation Cohort'})
+    pd.DataFrame({'Risk': [get_r(x) for x in y_p_tr], 'Val': y_train, 'Group': 'Training'}),
+    pd.DataFrame({'Risk': [get_r(x) for x in y_p_val], 'Val': y_val, 'Group': 'Validation'})
 ])
 
-plt.figure(figsize=(9, 6))
-pal = {'Training Cohort': '#252525', 'Validation Cohort': '#800020'}
-ax = sns.pointplot(data=res_df, x='Risk', y='Val', hue='Group', order=['Low','Intermediate','High'],
-                   palette=pal, errorbar=('ci', 95), capsize=0.1, dodge=0.2, 
-                   markers=['o','D'], linestyles=['-','--'], scale=0.9)
-ax.yaxis.grid(False) 
+fig, ax = plt.subplots(figsize=(WIDTH_SINGLE, WIDTH_SINGLE * 0.8))
+pal = {'Training': '#252525', 'Validation': '#800020'}
 
-plt.text(0.02, 0.97, r'$P_{trend} < 0.001$', transform=ax.transAxes, fontsize=FS_TEXT+2, fontweight='bold', va='top')
-plt.legend(frameon=False, loc='upper left', bbox_to_anchor=(0, 0.92), fontsize=FS_LEGEND)
+sns.pointplot(data=res_df, x='Risk', y='Val', hue='Group', order=['Low','Intermediate','High'],
+              palette=pal, errorbar=('ci', 95), capsize=0.1, dodge=0.2, 
+              markers=['o','D'], linestyles=['-','--'], scale=0.7, err_kws={'linewidth': 0.7}, ax=ax)
 
-means = res_df.groupby(['Group', 'Risk'])['Val'].mean()
-dh, dl = means[('Training Cohort', 'High')], means[('Training Cohort', 'Low')]
-vh, vl = means[('Validation Cohort', 'High')], means[('Validation Cohort', 'Low')]
-plt.text(2.2, dh + 0.015, f"Training: {dh/dl:.1f}x", color='#252525', fontweight='bold', va='bottom', fontsize=FS_TEXT+1)
-plt.text(2.2, vh - 0.015, f"Validation: {vh/vl:.1f}x", color='#800020', fontweight='bold', va='top', fontsize=FS_TEXT+1)
+ax.yaxis.grid(False)
+ax.text(0.02, 0.95, r'$P_{trend} < 0.001$', transform=ax.transAxes, fontsize=8, fontweight='bold', va='top')
+ax.legend(frameon=False, loc='upper left', bbox_to_anchor=(0, 0.90), fontsize=8)
 
-plt.ylabel("Observed Incidence (Mean ± 95% CI)", fontweight='bold', fontsize=FS_LABEL)
-plt.xlabel("Risk Stratification Group", fontweight='bold', fontsize=FS_LABEL)
-plt.xticks(fontsize=FS_TICK)
-plt.yticks(fontsize=FS_TICK)
-plt.xlim(-0.5, 2.8) 
-plt.ylim(0, max(dh, vh)*1.4)
-sns.despine(top=True, right=True, left=False, bottom=False)
-plt.savefig(r"C:\Users\smj\Desktop\Figure5_Validation.png", dpi=300, bbox_inches='tight', facecolor='white')
-plt.show()
+ax.set_ylabel("Observed Incidence", fontweight='bold', fontsize=8)
+ax.set_xlabel("Risk Group", fontweight='bold', fontsize=8)
+sns.despine(top=True, right=True)
 
-# ==============================================================================
-# Figure 6: Subgroup Analysis (Clean)
-# ==============================================================================
-print("[Step 7] Plotting Figure 6 (Clean Forest)...")
+save_figure(fig, r"C:\Users\smj\Desktop\Figure5_Validation.png", dpi=400)
+print("Generating Figure 6")
 y_pred_all = model.predict(X_encoded)
 df['Risk_Group'] = pd.cut(y_pred_all, bins=[-np.inf, thr[0], thr[1], np.inf], labels=['Low', 'Intermediate', 'High'])
-df['Age_Group'] = np.where(df['Mean_Age_Cleaned'] >= 60, '≥ 60 Years', '< 60 Years')
-df['Sex_Group'] = np.where(df['Male_Prop_Cleaned'] >= 0.7, 'Male Dominant', 'Female/Mixed')
+df['Age_Group'] = np.where(df['Mean_Age_Cleaned'] >= 60, '≥60 Years', '<60 Years')
+df['Sex_Group'] = np.where(df['Male_Prop_Cleaned'] >= 0.7, 'Male Dom.', 'Female/Mix')
 analysis_list = [
-    ('Overall', df), ('Age', df[df['Age_Group'] == '< 60 Years']), ('Age', df[df['Age_Group'] == '≥ 60 Years']),
-    ('Sex', df[df['Sex_Group'] == 'Male Dominant']), ('Sex', df[df['Sex_Group'] == 'Female/Mixed']),
-    ('Tumor', df[df['Tumor Type'].isin(['HCC', 'Liver Cancer'])]), ('Tumor', df[df['Tumor Type'].str.contains('Thyroid', na=False)]),
+    ('Overall', df), 
+    ('Age', df[df['Age_Group'] == '<60 Years']), ('Age', df[df['Age_Group'] == '≥60 Years']),
+    ('Sex', df[df['Sex_Group'] == 'Male Dom.']), ('Sex', df[df['Sex_Group'] == 'Female/Mix']),
+    ('Tumor', df[df['Tumor Type'].isin(['HCC', 'Liver Cancer'])]), 
     ('Tumor', df[df['Tumor Type'].isin(['RCC', 'Renal Cell Carcinoma'])])
 ]
-names = ['Overall Population', '< 60 Years', '≥ 60 Years', 'Male Dominant', 'Female/Mixed', 'HCC Cohort', 'Thyroid Cancer', 'RCC Cohort']
+names = ['Overall', '<60 Years', '≥60 Years', 'Male Dom.', 'Female/Mix', 'HCC', 'RCC']
 
 forest_data = []
 for i, (cat, sub_df) in enumerate(analysis_list):
@@ -283,20 +232,23 @@ for i, (cat, sub_df) in enumerate(analysis_list):
     forest_data.append({'Subgroup': names[i], 'RR': rr, 'Lower': np.exp(np.log(rr)-1.96*se), 'Upper': np.exp(np.log(rr)+1.96*se)})
 
 f_df = pd.DataFrame(forest_data).iloc[::-1]
-plt.figure(figsize=(12, 8))
-plt.axvline(x=1, color='gray', linestyle='--', linewidth=1)
-plt.errorbar(f_df['RR'], range(len(f_df)), xerr=[f_df['RR']-f_df['Lower'], f_df['Upper']-f_df['RR']], 
-             fmt='s', color='#252525', ecolor='black', capsize=3, markersize=8)
-plt.yticks(range(len(f_df)), f_df['Subgroup'], fontsize=FS_TICK, fontweight='bold')
-plt.xticks(fontsize=FS_TICK)
-text_x = f_df['Upper'].max() * 1.15
-for i, row in enumerate(f_df.itertuples()):
-    plt.text(text_x, i, f"{row.RR:.2f} [{row.Lower:.2f}-{row.Upper:.2f}]", va='center', ha='left', fontsize=FS_TEXT)
-plt.xlabel('Risk Ratio (High vs. Low)', fontweight='bold', fontsize=FS_LABEL)
-plt.xlim(0, text_x * 1.3)
-sns.despine(left=True, top=True, right=True, bottom=False)
-plt.grid(False)
-plt.savefig(r"C:\Users\smj\Desktop\Figure6_Subgroup.png", dpi=300, bbox_inches='tight', facecolor='white')
-plt.show()
 
-print("Execution complete.")
+fig, ax = plt.subplots(figsize=(WIDTH_DOUBLE, len(f_df) * 0.4 + 1))
+ax.axvline(x=1, color='gray', linestyle='--', linewidth=0.7)
+ax.errorbar(f_df['RR'], range(len(f_df)), xerr=[f_df['RR']-f_df['Lower'], f_df['Upper']-f_df['RR']], 
+             fmt='s', color='#252525', ecolor='black', capsize=2, markersize=5, linewidth=0.7)
+
+ax.set_yticks(range(len(f_df)))
+ax.set_yticklabels(f_df['Subgroup'], fontsize=8, fontweight='bold')
+text_x = f_df['Upper'].max() * 1.1
+for i, row in enumerate(f_df.itertuples()):
+    ax.text(text_x, i, f"{row.RR:.2f} [{row.Lower:.2f}-{row.Upper:.2f}]", va='center', ha='left', fontsize=8)
+
+ax.set_xlabel('Risk Ratio (High vs. Low)', fontweight='bold', fontsize=8)
+ax.set_xlim(0, text_x * 1.4)
+sns.despine(left=True, top=True, right=True, bottom=False)
+ax.grid(False)
+
+save_figure(fig, r"C:\Users\smj\Desktop\Figure6_Subgroup.png", dpi=400)
+
+print("All figures saved successfully.")
